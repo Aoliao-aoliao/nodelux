@@ -1,0 +1,186 @@
+# 推送 v0.1.3 这样的 tag：编译 → 给探针签名、打 Docker 镜像包 → 验签 → 建 Release 草稿（只有仓库管理员看得到）。
+# 草稿检查没问题，点「Publish release」以后，才把这个 Release 里的程序打成 Docker 镜像推送出去。
+# 手动运行是试跑：用临时生成的密钥签名，不建 Release，也不推镜像。
+#
+# 探针的签名私钥放在仓库的加密保管里（环境 release 的 AGENT_SIGN_KEY，只给 v 开头的 tag 用），
+# 只有「编译、签名、打包」这一步拿得到；别人提交的代码跑不到这里，日志里也看不到。
+# 用到的 action 都锁到具体的提交：标签可以被改指到别的代码上，提交号不会变。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch: {}
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/aoliao-aoliao/nodelux
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' && github.repository == 'Aoliao-aoliao/nodelux'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    permissions:
+      contents: read
+    outputs:
+      ver: ${{ steps.v.outputs.ver }}
+      channel: ${{ steps.v.outputs.channel }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: false
+
+      - name: 版本号
+        id: v
+        run: |
+          VER=$(sed -n 's/.*AppVersion *= *"\([^"]*\)".*/\1/p' internal/panel/server/server.go | head -1)
+          case "$VER" in *[!0-9A-Za-z.-]*|"") echo "读不到版本号"; exit 1 ;; esac
+          [ "$GITHUB_EVENT_NAME" != push ] || [ "$GITHUB_REF_NAME" = "v$VER" ] || { echo "tag 是 $GITHUB_REF_NAME，代码里是 $VER，不一致"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" != push ] || grep -qF "v$VER" .github/release-notes.md || { echo "更新说明里没有 v$VER，还是上一版的吧"; exit 1; }
+          case "$VER" in *-*) CH=dev ;; *) CH=stable ;; esac
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"; echo "channel=$CH" >> "$GITHUB_OUTPUT"; echo "版本 $VER，通道 $CH"
+
+      - name: 检查代码
+        run: go vet ./...
+
+      - name: 编译、签名、打包
+        env:
+          NODELUX_AGENT_SIGN_KEY: ${{ secrets.AGENT_SIGN_KEY }}
+          VER: ${{ steps.v.outputs.ver }}
+        run: |
+          PUB=
+          if [ "$GITHUB_EVENT_NAME" != push ]; then   # 试跑：临时生成一对密钥
+            PUB=$(go run ./cmd/agentsign -gen "$RUNNER_TEMP/key"); NODELUX_AGENT_SIGN_KEY=$(cat "$RUNNER_TEMP/key"); export NODELUX_AGENT_SIGN_KEY
+          fi
+          [ -n "$NODELUX_AGENT_SIGN_KEY" ] || { echo "没有签名私钥（环境 release 的 AGENT_SIGN_KEY）"; exit 1; }
+          make release VERSION="$VER" AGENT_SIGN_PUB="$PUB"
+          echo "${PUB:-$(sed -n 's/.*agentSignPub *= *"\([^"]*\)".*/\1/p' cmd/agent/*.go | head -1)}" > "$RUNNER_TEMP/pub"
+
+      - name: Docker 镜像包（一键安装脚本下载的就是它）
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+        run: |
+          bash scripts/build-images.sh "$VER" dist
+          ls -l dist/"$VER"/nodelux-image-"$VER"-linux-{amd64,arm64}.tar.gz   # 少一个就停在这里
+
+      - name: 逐个验签名
+        working-directory: dist/${{ steps.v.outputs.ver }}
+        run: |
+          T=$RUNNER_TEMP; n=0
+          printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA$(cat "$T/pub")" '-----END PUBLIC KEY-----' > "$T/pub.pem"
+          for f in nodelux-agent-*; do
+            case "$f" in *.sig) continue ;; esac
+            printf 'nodelux-agent-sig-v1\n%s\n%s' "$f" "$(sha256sum "$f" | cut -d' ' -f1)" > "$T/msg"; base64 -d "$f.sig" > "$T/sig"
+            openssl pkeyutl -verify -pubin -inkey "$T/pub.pem" -rawin -in "$T/msg" -sigfile "$T/sig" >/dev/null || { echo "$f 的签名不对"; exit 1; }
+            n=$((n+1))
+          done
+          sha256sum -c ./*.sha256; ls -l; echo "$n 个探针的签名都对"; [ "$n" -ge 10 ]
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/${{ steps.v.outputs.ver }}
+          if-no-files-found: error
+          retention-days: 3
+
+  notes:
+    name: Release 草稿
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: 建草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRE: ${{ needs.build.outputs.channel == 'dev' && '--prerelease' || '' }}
+        run: |
+          # 上次没传完留下的草稿先删掉，不然会有两份同名的；已经发布的不会动，下一步会报错停下
+          for _ in 1 2 3; do
+            [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)" = true ] || break
+            gh release delete "$GITHUB_REF_NAME" --yes
+          done
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag $PRE --title "$GITHUB_REF_NAME" --notes-file .github/release-notes.md dist/*
+
+  # 镜像里直接放 Release 里编好的程序，不在镜像里编译，没有 RUN 步骤：在 x86 机器上也能很快打好 arm64 的
+  image:
+    name: Docker 镜像
+    needs: build
+    if: ${{ !cancelled() && (github.event_name == 'release' && github.repository == 'Aoliao-aoliao/nodelux' || github.event_name == 'workflow_dispatch' && needs.build.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: 试跑：取刚编译好的程序
+        if: github.event_name != 'release'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: 取 Release 里的程序
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release download "$GITHUB_REF_NAME" --dir dist --pattern "nodelux-${GITHUB_REF_NAME#v}-linux-*.tar.gz*"
+      - name: 准备镜像内容
+        id: v
+        run: |
+          VER=$(sed -n 's/.*AppVersion *= *"\([^"]*\)".*/\1/p' internal/panel/server/server.go | head -1)
+          [ "$GITHUB_EVENT_NAME" != release ] || [ "$GITHUB_REF_NAME" = "v$VER" ] || { echo "Release 是 $GITHUB_REF_NAME，代码里是 $VER，不一致"; exit 1; }
+          case "$VER" in *-*) CH=dev ;; *) CH=stable ;; esac
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"; echo "channel=$CH" >> "$GITHUB_OUTPUT"
+          mkdir -p img/data; touch img/data/.keep; cp deploy/entrypoint.sh img/
+          for a in amd64 arm64; do
+            (cd dist && sha256sum -c "nodelux-$VER-linux-$a.tar.gz.sha256")
+            mkdir -p img/$a; tar xzf "dist/nodelux-$VER-linux-$a.tar.gz" -C img/$a
+          done
+          sed -e 's#^COPY nodelux-panel #COPY ${TARGETARCH}/nodelux-panel #' -e 's#^COPY agents/ #COPY ${TARGETARCH}/agents/ #' \
+              -e 's#^FROM \(.*\)$#FROM \1\nARG TARGETARCH#' Dockerfile.release > img/Dockerfile
+          [ "$(grep -c 'TARGETARCH}/' img/Dockerfile)" = 2 ] || { cat img/Dockerfile; exit 1; }
+      - name: 打镜像
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+          CH: ${{ steps.v.outputs.channel }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker buildx create --use >/dev/null
+          B=(docker buildx build --platform linux/amd64,linux/arm64 --provenance=false
+             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.title=Nodelux"
+             --label "org.opencontainers.image.url=https://www.cccw.xyz" --label "org.opencontainers.image.version=$VER" --label "org.opencontainers.image.revision=$GITHUB_SHA")
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+            "${B[@]}" --push -t "$IMAGE:$VER" -t "$IMAGE:$CH" img
+          else
+            "${B[@]}" img && echo "试跑：镜像打好了，没有推送"
+          fi
+      - name: 试跑时确认能不能推送镜像（把 stable 原样重新标一遍，内容不变）
+        if: github.event_name != 'release' && github.repository == 'Aoliao-aoliao/nodelux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" && docker buildx imagetools create -t "$IMAGE:stable" "$IMAGE:stable"

@@ -1,0 +1,14 @@
+/bin/
+/dist/
+/data/
+*.db
+*.db-shm
+*.db-wal
+node_modules/
+*.key
+*.pem
+*.env
+.env*
+*.tar.gz
+*.tsbuildinfo
+__pycache__/
