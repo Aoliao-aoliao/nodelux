@@ -14,6 +14,8 @@
 <a href="https://www.cccw.xyz/features">全部功能</a>
 </p>
 
+<p align="center">作者：<a href="https://github.com/Aoliao-aoliao">草丛</a></p>
+
 <p align="center"><a href="https://demo.cccw.xyz"><img src=".github/images/hero.webp" alt="Nodelux 首页，桌面和手机"></a></p>
 
 ## 安装
@@ -125,7 +127,7 @@ docker build -t nodelux .
 - [Releases](https://github.com/Aoliao-aoliao/nodelux/releases) 发布 Nodelux 安装包（面板 + 各平台探针）。
 - Docker 镜像：`ghcr.io/aoliao-aoliao/nodelux`（amd64、arm64）。
 - 使用问题和建议请在 Issues 里反馈，也欢迎提交 Pull Request。
-- 协议：[MIT](LICENSE)。
+- 协议：[MIT](LICENSE)，© 2026 草丛（[Aoliao-aoliao](https://github.com/Aoliao-aoliao)）。
 
 ## English
 
