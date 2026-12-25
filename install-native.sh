@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Nodelux 一键安装（直装版，systemd 管理，不用 Docker；Docker 版是 install.sh）
-#   安装：curl -fsSL https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash
-#   带参数：curl -fsSL https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash -s -- --port=5555 --ip
-#   升级：curl -fsSL https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash -s -- --update
-#   卸载：curl -fsSL https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash -s -- --uninstall   （数据保留，彻底删除需手动 rm -rf 安装目录）
+#   安装：curl -fsSL --retry 5 https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash
+#   带参数：curl -fsSL --retry 5 https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash -s -- --port=5555 --ip
+#   升级：curl -fsSL --retry 5 https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash -s -- --update
+#   卸载：curl -fsSL --retry 5 https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash -s -- --uninstall   （数据保留，彻底删除需手动 rm -rf 安装目录）
 # 参数：
 #   --port=端口            面板端口，默认 5555（已经装过的，写了 --port、--ip 才改）
 #   --ip / --no-ip         允许 / 禁止直接用 IP:端口 访问（默认只监听本机，需配合 Nginx / Caddy 反向代理绑定域名）
@@ -12,6 +12,7 @@
 #   --update / --uninstall
 #   --enable-watchtower    Docker 版自动更新用；直装版忽略，升级请用 --update
 set -euo pipefail
+{ # 整个脚本读完才开始执行：下载到一半断了，什么都不会做
 
 RAW="https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main"   # 脚本从这里下载
 GH="https://github.com/Aoliao-aoliao/nodelux"   # 安装包从这里下载
@@ -117,8 +118,8 @@ pkg() { # 自动装一个系统软件包：$1 是 Debian、Ubuntu 上的名字�
   command -v apt-get >/dev/null 2>&1 || command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1 || return 0
   info "正在从系统软件源安装 $2（软件源慢的要等几分钟）…"   # 不写的话，慢的时候看着像卡死了
   if command -v apt-get >/dev/null 2>&1; then apt-get install -y -qq "$1" || { apt-get update -qq && apt-get install -y -qq "$1"; }
-  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q "$2"
-  elif command -v yum >/dev/null 2>&1; then yum install -y -q "$2"
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q "$2" || dnf install -y -q "$2"   # 软件源偶尔一时连不上，再试一次
+  elif command -v yum >/dev/null 2>&1; then yum install -y -q "$2" || yum install -y -q "$2"
   fi </dev/null >/dev/null 2>&1 || true   # </dev/null：脚本是从管道读进来的，不能让包管理器把后面的内容吃掉
 }
 command -v tar  >/dev/null 2>&1 || pkg tar tar   # openEuler、龙蜥 23 的官方镜像里都没有
@@ -304,7 +305,7 @@ if ! healthy "$WAIT"; then
 fi
 SWAP=0
 rm -rf "$PREV"
-[ "$WATCHTOWER" = 1 ] && info "提示：--enable-watchtower 只对 Docker 版有用；直装版升级请执行：curl -fsSL $RAW/install-native.sh | bash -s -- --update"
+[ "$WATCHTOWER" = 1 ] && info "提示：--enable-watchtower 只对 Docker 版有用；直装版升级请执行：curl -fsSL --retry 5 $RAW/install-native.sh | bash -s -- --update"
 
 if [ "$MODE" = update ]; then
   green "已升级到 $VER，数据保留。"
@@ -329,3 +330,4 @@ info ""
 info ""
 info "常用命令：nlx login（重新生成登录码）、nlx reset-password（忘记密码救援）、nlx status、nlx update"
 exit 0
+}

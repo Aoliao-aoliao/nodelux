@@ -19,13 +19,13 @@
 ## 安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install.sh | bash
+curl -fsSL --retry 5 https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install.sh | bash
 ```
 
 不用 Docker 时：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash
+curl -fsSL --retry 5 https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install-native.sh | bash
 ```
 
 安装后进入后台即可接入节点，步骤见[快速开始](https://docs.cccw.xyz/quick-start)。日常用 `nlx` 命令管理：`nlx status`、`nlx logs`、`nlx update`、`nlx login`。
@@ -129,4 +129,4 @@ docker build -t nodelux .
 
 ## English
 
-Nodelux is a self-hosted server monitoring panel for people running many VPS and edge nodes. It covers real-time resource metrics, network quality (TCPing latency, jitter and packet loss to China Telecom, Unicom and Mobile), scheduled MTR route tracing with route-change alerts, IP ownership lookup and streaming unlock checks, Telegram / email / webhook alerts, WebSSH with SFTP, renewal tracking, plugins and themes. All features are free with no node limit, and the source code is released under the MIT license. Install with `curl -fsSL https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install.sh | bash`. Website: https://www.cccw.xyz · Docs: https://docs.cccw.xyz
+Nodelux is a self-hosted server monitoring panel for people running many VPS and edge nodes. It covers real-time resource metrics, network quality (TCPing latency, jitter and packet loss to China Telecom, Unicom and Mobile), scheduled MTR route tracing with route-change alerts, IP ownership lookup and streaming unlock checks, Telegram / email / webhook alerts, WebSSH with SFTP, renewal tracking, plugins and themes. All features are free with no node limit, and the source code is released under the MIT license. Install with `curl -fsSL --retry 5 https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/install.sh | bash`. Website: https://www.cccw.xyz · Docs: https://docs.cccw.xyz
