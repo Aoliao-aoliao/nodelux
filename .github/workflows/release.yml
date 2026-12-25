@@ -73,18 +73,10 @@ jobs:
           bash scripts/build-images.sh "$VER" dist
           ls -l dist/"$VER"/nodelux-image-"$VER"-linux-{amd64,arm64}.tar.gz   # 少一个就停在这里
 
-      - name: 逐个验签名
-        working-directory: dist/${{ steps.v.outputs.ver }}
-        run: |
-          T=$RUNNER_TEMP; n=0
-          printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA$(cat "$T/pub")" '-----END PUBLIC KEY-----' > "$T/pub.pem"
-          for f in nodelux-agent-*; do
-            case "$f" in *.sig) continue ;; esac
-            printf 'nodelux-agent-sig-v1\n%s\n%s' "$f" "$(sha256sum "$f" | cut -d' ' -f1)" > "$T/msg"; base64 -d "$f.sig" > "$T/sig"
-            openssl pkeyutl -verify -pubin -inkey "$T/pub.pem" -rawin -in "$T/msg" -sigfile "$T/sig" >/dev/null || { echo "$f 的签名不对"; exit 1; }
-            n=$((n+1))
-          done
-          sha256sum -c ./*.sha256; ls -l; echo "$n 个探针的签名都对"; [ "$n" -ge 10 ]
+      - name: 核对文件和签名
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+        run: bash scripts/check-release.sh "dist/$VER" "$VER" "$(cat "$RUNNER_TEMP/pub")" all
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -179,8 +171,14 @@ jobs:
           else
             "${B[@]}" img && echo "试跑：镜像打好了，没有推送"
           fi
-      - name: 试跑时确认能不能推送镜像（把 stable 原样重新标一遍，内容不变）
+      - name: 试跑时确认能不能推送镜像（只申请上传，不传内容）
         if: github.event_name != 'release' && github.repository == 'Aoliao-aoliao/nodelux'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" && docker buildx imagetools create -t "$IMAGE:stable" "$IMAGE:stable"
+        run: |
+          # 不能用「把 stable 原样再推一遍」来试：内容没变就不会真的写，没有权限也显示成功
+          P=${IMAGE#ghcr.io/}
+          T=$(curl -fsS --retry 3 -u "$GITHUB_ACTOR:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$P:pull,push" | jq -r .token)
+          C=$(curl -sS --retry 3 -o "$RUNNER_TEMP/r" -w '%{http_code}' -X POST -H "Authorization: Bearer $T" "https://ghcr.io/v2/$P/blobs/uploads/")
+          [ "$C" = 202 ] || { cat "$RUNNER_TEMP/r"; echo; echo "推不上去（$C）：到这个镜像的 Package settings → Manage Actions access 加上本仓库，Role 选 Write"; exit 1; }
+          echo "能推送"

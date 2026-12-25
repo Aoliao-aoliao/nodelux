@@ -86,7 +86,7 @@ oaA7treK1forEroBngsB/JSAN3VY36Jcb0aL1qE7Qhc=
 自己验证一个安装包（需要 OpenSSL 3，文件名按系统和架构换）：
 
 ```bash
-F=nodelux-agent-linux-amd64   # 从 Releases 或你的面板下载 $F 和 $F.sig
+F=nodelux-agent-linux-amd64   # $F 和 $F.sig 都在 Releases 的 nodelux-agents-版本号.tar.gz 里，也可以从你的面板下载
 printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEAoaA7treK1forEroBngsB/JSAN3VY36Jcb0aL1qE7Qhc=' '-----END PUBLIC KEY-----' > nodelux.pub
 printf 'nodelux-agent-sig-v1\n%s\n%s' "$F" "$(sha256sum $F | cut -d' ' -f1)" > msg
 base64 -d $F.sig > sig.bin

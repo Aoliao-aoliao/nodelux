@@ -1,5 +1,5 @@
 # Nodelux 构建（需要 Go 1.26+，在 Linux/macOS 上执行）
-VERSION ?= 0.1.3
+VERSION ?= 0.1.4
 LDFLAGS := -s -w
 # 测试用：AGENT_SIGN_PUB=<base64 公钥> 换掉探针内置的官方公钥
 AGENT_PUB_FLAG := $(if $(AGENT_SIGN_PUB),-X main.agentSignPub=$(AGENT_SIGN_PUB),)
@@ -42,7 +42,8 @@ release: agents
 		tar czf dist/$(VERSION)/nodelux-$(VERSION)-linux-$$a.tar.gz -C dist/pkg/$$a nodelux-panel agents; \
 		(cd dist/$(VERSION) && sha256sum nodelux-$(VERSION)-linux-$$a.tar.gz > nodelux-$(VERSION)-linux-$$a.tar.gz.sha256); \
 	done
-	@cp bin/agents/nodelux-agent-* dist/$(VERSION)/  # 探针单独上传，连同官方签名 .sig，方便用户自己验证
+	@# 全部探针和它们的官方签名 .sig 另外合成一个包：想自己验证的人用，安装和升级都用不到
+	@cd bin/agents && tar czf ../../dist/$(VERSION)/nodelux-agents-$(VERSION).tar.gz nodelux-agent-*
 	@rm -rf dist/pkg
 
 clean:
