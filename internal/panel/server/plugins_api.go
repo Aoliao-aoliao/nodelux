@@ -136,22 +136,34 @@ func (p *plugMgr) install(files pkgFS, o installOpts) (*plugRec, string, error) 
 		return nil, "", fmt.Errorf("写入插件目录失败：%w", err)
 	}
 	dst, prev := p.pkgDir(m.ID), p.prevDir(m.ID)
-	_ = os.RemoveAll(prev)
+	// good：上一次升级的新版一次都没启动成功过，更早那个跑得好好的版本还留着等着退回去，这时又传了一个包。
+	// 这一个再起不来，该退回的还是那个跑得好好的版本，不是没启动成功过的这一版：留着的那版不动，只把没成功的这版换掉。
+	var good *plugRec
 	if old != nil {
 		p.stop(m.ID, "upgrade")
 		p.mu.Lock()
 		rec.flags, rec.DataVer = old.flags, old.DataVer // 停下来以后再抄：旧版可能刚好在这时候启动完
+		ran := old.ran
 		p.mu.Unlock()
+		if !ran {
+			good = p.pendingOld(old)
+		}
 	}
-	undo := func() { // 没装成：旧版的目录换回来，原来在跑的接着跑
+	side := prev // 现在装着的这一版先挪到哪：平时就是「留着的旧版」的位置
+	if good != nil {
+		side = stage + ".old" // 也是 . 开头的：面板中途重启的话，启动时会当成临时目录清掉
+	} else {
+		_ = os.RemoveAll(prev)
+	}
+	undo := func() { // 没装成：挪开的那一版换回来，原来在跑的接着跑
 		_ = os.RemoveAll(stage)
-		if _, err := os.Stat(prev); err == nil {
+		if _, err := os.Stat(side); err == nil {
 			_ = os.RemoveAll(dst)
-			_ = os.Rename(prev, dst)
+			_ = os.Rename(side, dst)
 		}
 		p.apply(m.ID)
 	}
-	err = os.Rename(dst, prev) // 旧版，或者损坏的插件留下的目录
+	err = os.Rename(dst, side) // 旧版，或者损坏的插件留下的目录
 	if err == nil || os.IsNotExist(err) {
 		err = os.Rename(stage, dst)
 	}
@@ -167,6 +179,9 @@ func (p *plugMgr) install(files pkgFS, o installOpts) (*plugRec, string, error) 
 		}
 		return nil, "", p.notSaved(m.ID, "没有更新成功，还是原来的 v"+old.Version, err)
 	}
+	if good != nil {
+		_ = os.RemoveAll(side) // 没启动成功过的那一版不用留
+	}
 	p.mu.Lock()
 	p.recs[m.ID] = rec
 	delete(p.broken, m.ID)
@@ -176,42 +191,52 @@ func (p *plugMgr) install(files pkgFS, o installOpts) (*plugRec, string, error) 
 	p.apply(m.ID)
 	p.waitSettled(m.ID)
 	p.s.rulesChanged()
-	if old == nil || action == "reinstalled" || !old.Enabled { // 没有能退回去的旧版
+	back := old // 新版起不来时退回去的那一版
+	if good != nil {
+		back = good
+	} else if old == nil || action == "reinstalled" || !old.Enabled { // 没有能退回去的旧版
 		_ = os.RemoveAll(prev)
 		return p.get(m.ID), action, nil
 	}
-	done, err := p.finishUpgrade(rec, old)
+	done, err := p.finishUpgrade(rec, back)
 	if err != nil {
 		return nil, "", err
 	}
 	if !done { // 迁移数据可能要几分钟，不让页面一直等
-		go p.watchUpgrade(rec, old)
+		go p.watchUpgrade(rec, back)
 	}
 	return p.get(m.ID), action, nil
 }
 
 // finishUpgrade 看新版起来了没有：启动成功了才删掉旧版；起不来就退回旧版，返回原因。
-// 还没启动成功过的（在迁移数据、中途被停用、等批准权限、运行环境还在下载）返回 false，旧版先留着：这时候删了，之后起不来就退不回去了。
+// 还没启动成功过的（在迁移数据、中途被停用、等批准权限、运行环境还在下载、数据库连不上）返回 false，旧版先留着：这时候删了，之后起不来就退不回去了。
 // 调用时已持有 pkgMu。
 func (p *plugMgr) finishUpgrade(rec, old *plugRec) (done bool, _ error) {
 	id := rec.ID
 	p.mu.Lock()
-	cur, st, why, ran := p.recs[id], rec.State, rec.Err, rec.ran
+	cur, st, why, ran, dbWait, dataVer := p.recs[id], rec.State, rec.Err, rec.ran, rec.dbWait, rec.DataVer
 	p.mu.Unlock()
 	switch {
 	case cur != rec: // 等的时候又装了一次，或者卸载了，那边会收拾
 		return true, nil
-	case ran: // 启动成功过的不退：数据已经是新版的格式，旧版读不了
+	case ran || dataVer == rec.m.dataVersion() && dataVer != old.m.dataVersion():
+		// 启动成功过的不退：数据已经是新版的格式，旧版读不了。
+		// 后一种是数据版本其实存上了、当时却没读到（见 commitData），重新启动时才从数据库里读出来（见 boot）：这以后新版就算起不来也不能退
 		_ = os.RemoveAll(p.prevDir(id))
 		return true, nil
 	case st != "failed" || why == nodeWaitMsg:
+		return false, nil
+	case dbWait:
+		// 数据库连不上才没启动成，说明不了这一版能不能用，不退。这时候退回去还可能弄坏数据：数据版本说不定已经存上了
+		// （提交那一刻断开，回头再看也没读到，见 commitData），把旧版的记录写回去，转好的数据就会被当成旧格式再用。
+		// 新旧两版的文件都不动，等自动重启（见 retryLater）或者站长再开一次：那时候新版真的起不来再退
 		return false, nil
 	}
 	if _, err := os.Stat(p.prevDir(id)); err != nil { // 等的时候又传过一次包，更早的旧版已经删了：没有能退回去的，留着现在的文件
 		return true, nil
 	}
-	why, _, _ = strings.Cut(why, "，10 秒后自动重启") // 马上就退回去，不会再重启它了
-	p.stop(id, "retry")                        // 等新版的进程退干净，它迁移过的数据在那时还原
+	why = plugRetryNote.ReplaceAllString(why, "") // 马上就退回去，不会再重启它了
+	p.stop(id, "retry")                           // 等新版的进程退干净，它迁移过的数据在那时还原
 	dst := p.pkgDir(id)
 	err := os.RemoveAll(dst)
 	if err == nil {
@@ -223,7 +248,7 @@ func (p *plugMgr) finishUpgrade(rec, old *plugRec) (done bool, _ error) {
 			Message: fmt.Sprintf("v%s 启动失败：%s。旧版 v%s 也没能换回来（%s），请重新上传插件包", rec.Version, why, old.Version, whyText(err))}
 	}
 	p.mu.Lock()
-	old.State, old.Failure, old.Err = "disabled", "", ""
+	old.State, old.Failure, old.Err, old.dbWait = "disabled", "", "", false
 	p.recs[id] = old
 	p.mu.Unlock()
 	if err := p.save(old); err != nil { // 不耽误旧版接着跑；重启后以文件里的版本为准，见 load
@@ -233,10 +258,22 @@ func (p *plugMgr) finishUpgrade(rec, old *plugRec) (done bool, _ error) {
 	p.waitSettled(id)
 	msg := fmt.Sprintf("v%s 启动失败，已退回 v%s：%s", rec.Version, old.Version, why)
 	p.mu.Lock()
-	if old.State == "failed" {
-		msg += "。旧版也没有启动成功：" + old.Err
-	}
+	oldSt, oldErr := old.State, old.Err
 	p.mu.Unlock()
+	switch oldSt { // 退回去了却没在跑的要说出来：只说「已退回」，站长会以为旧版好好地跑着
+	case "enabled":
+	case "failed":
+		msg += "。旧版也没有启动成功：" + oldErr
+	case "pending-approval": // 记录是照没启动成功的那一版拼的话（见 pendingOld），批准过的权限不一定够旧版用：不替站长补批准，只说清楚
+		msg += "。旧版待批准权限，还没有运行，请到后台「插件」批准"
+	case "starting":
+		msg += "。旧版还在启动"
+	default:
+		msg += "。旧版现在没有运行"
+		if oldErr != "" {
+			msg += "：" + oldErr
+		}
+	}
 	return true, &pmError{Code: "PLUGIN_UPGRADE_FAILED", Message: msg, Status: 409}
 }
 
@@ -261,6 +298,33 @@ func (p *plugMgr) watchUpgrade(rec, old *plugRec) {
 			return
 		}
 	}
+}
+
+// installedText 装好以后回给页面的那句话，平时就是 def。
+// 升级的新版因为数据库的问题还没启动成功的（见 finishUpgrade），不能只说「已安装」：这一版能不能用还不知道，旧版先留着，等自动重启有了结果才算数。
+func (p *plugMgr) installedText(rec *plugRec, def string) string {
+	p.mu.Lock()
+	wait, why := rec.State == "failed" && rec.dbWait, rec.Err
+	p.mu.Unlock()
+	if _, err := os.Stat(p.prevDir(rec.ID)); !wait || err != nil { // 没有留着的旧版就不是升级，没有要等着确认的
+		return def
+	}
+	return fmt.Sprintf("v%s 已经装上，但这次升级还没有确认（%s）。稍后会自动重启，新版确实起不来才退回原来的版本", rec.Version, plugRetryNote.ReplaceAllString(why, ""))
+}
+
+// installedReply 装好以后回给页面的话和内容。升级还没确认的，那句话在 notice 里再放一份：页面弹的提示是它自己拼的，只看内容、不看这句话。
+func (p *plugMgr) installedReply(rec *plugRec, def, action string) (string, map[string]any) {
+	msg := p.installedText(rec, def)
+	data := map[string]any{"id": rec.ID, "name": rec.m.Name, "version": rec.Version, "action": action, "plugin": p.view(rec)}
+	if msg != def {
+		data["notice"] = msg
+	}
+	return msg, data
+}
+
+func (p *plugMgr) replyInstalled(w http.ResponseWriter, rec *plugRec, def, action string) {
+	msg, data := p.installedReply(rec, def, action)
+	okMsg(w, msg, data)
 }
 
 // pendingOld 面板重启前升级还没做完时留下的旧版：新版启动成功之前不删，起不来还能退回去。
@@ -1342,7 +1406,7 @@ func (s *Server) pluginExtRoutes(m *http.ServeMux, a func(string, http.HandlerFu
 			writeJSON(w, st, map[string]any{"success": false, "errorCode": we.Code, "message": we.Message})
 			return
 		}
-		fail(w, 500, "INTERNAL", def+"："+whyText(err))
+		fail(w, 500, "INTERNAL", def+"："+whyText(err), err)
 	}
 	builtin := func(id string) map[string]any {
 		for _, x := range builtinPlugins {
@@ -1387,7 +1451,7 @@ func (s *Server) pluginExtRoutes(m *http.ServeMux, a func(string, http.HandlerFu
 			_, _ = s.store.GetSetting(settingPlugins, &mm)
 			mm[id] = b.Enabled
 			if err := s.store.SetSetting(settingPlugins, mm); err != nil {
-				fail(w, 500, "INTERNAL", "保存失败")
+				fail(w, 500, "INTERNAL", "保存失败", err)
 				return
 			}
 			s.audit(r, "plugin_toggle", map[string]any{"plugin": id, "enabled": b.Enabled})
@@ -1613,7 +1677,7 @@ func (s *Server) pluginExtRoutes(m *http.ServeMux, a func(string, http.HandlerFu
 			return
 		}
 		s.audit(r, "plugin_install", map[string]any{"plugin": rec.ID, "version": rec.Version, "action": action, "source": rec.Source})
-		okMsg(w, "已安装", map[string]any{"id": rec.ID, "name": rec.m.Name, "version": rec.Version, "action": action, "plugin": p.view(rec)})
+		p.replyInstalled(w, rec, "已安装", action)
 	})
 	a("DELETE /api/admin/packages/{type}/{id}", func(w http.ResponseWriter, r *http.Request) {
 		typ, id := r.PathValue("type"), r.PathValue("id")
@@ -1723,7 +1787,7 @@ func (s *Server) pluginExtRoutes(m *http.ServeMux, a func(string, http.HandlerFu
 			return
 		}
 		s.audit(r, "plugin_dev_install", map[string]any{"plugin": rec.ID, "version": rec.Version, "action": action})
-		okMsg(w, "已安装", map[string]any{"id": rec.ID, "name": rec.m.Name, "version": rec.Version, "action": action, "plugin": p.view(rec)})
+		p.replyInstalled(w, rec, "已安装", action)
 	})
 	a("POST /api/admin/packages/dev-reload/{id}", func(w http.ResponseWriter, r *http.Request) {
 		rec := p.get(r.PathValue("id"))
@@ -1749,7 +1813,7 @@ func (s *Server) pluginExtRoutes(m *http.ServeMux, a func(string, http.HandlerFu
 		p.mu.Lock()
 		p.devSeen[nr.DevDir] = dirFingerprint(nr.DevDir)
 		p.mu.Unlock()
-		okMsg(w, "已重新加载", map[string]any{"id": nr.ID, "name": nr.m.Name, "version": nr.Version, "action": action, "plugin": p.view(nr)})
+		p.replyInstalled(w, nr, "已重新加载", action)
 	})
 
 	// 插件后台接口
