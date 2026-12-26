@@ -69,6 +69,29 @@ func noteWrite(err error, main bool) error {
 	return err
 }
 
+// UnsureText 写库时连接正好断开（命令发出去了，没等到数据库回话）：这一次有没有存上，面板不知道。
+// 照实说，不一口咬定没存上：其实存上了的，再做一遍有些会变成两份（加节点、续费、记一笔账）。
+const UnsureText = "和数据库的连接正好在保存时断开了，这一次不确定有没有存上。请刷新页面看一下，没存上再做一次"
+
+// unsureErr 这一次写入说不准有没有存上（见 driver.go 的 unsure）。包在数据库报的错外面，跟着错误一路回到发起这次写入的地方：
+// 谁的写入被掐断，谁拿到它。直接显示出来的就是 UnsureText，数据库的英文原话用 UnsureCause 取。
+type unsureErr struct{ cause error }
+
+func (e *unsureErr) Error() string { return UnsureText }
+func (e *unsureErr) Unwrap() error { return e.cause }
+
+// UnsureCause err 是「说不准有没有存上」时，返回数据库当时报的错（记日志用）；不是就返回 nil。
+func UnsureCause(err error) error {
+	var u *unsureErr
+	if errors.As(err, &u) {
+		return u.cause
+	}
+	return nil
+}
+
+// Unsure err 是不是「说不准有没有存上」：页面要照实说不确定，不能说成没存上。
+func Unsure(err error) bool { return UnsureCause(err) != nil }
+
 var readFails atomic.Int64
 
 // ReadFails 面板自己的数据库，查询一共失败过几次。算之前、算完各看一次，不一样就是有数据没读出来，结果可能是缺的。

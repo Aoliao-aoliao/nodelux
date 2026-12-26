@@ -181,3 +181,50 @@ func TestWriteProblemScope(t *testing.T) {
 		}
 	}
 }
+
+// notSent 还没发给数据库就失败的那种错（pgx 用这个办法标出来）。
+type notSent struct{}
+
+func (notSent) Error() string     { return "write failed" }
+func (notSent) SafeToRetry() bool { return true }
+
+// 写入报错以后，说不准有没有存上的只有一种：这条命令本身就是一次提交、已经发出去、连接在等回话时断了。
+// 别的都确定没存上。说不准的包一层跟着错误走，只有发起那次写入的地方拿得到。
+func TestUnsureAfter(t *testing.T) {
+	sent := errors.New("unexpected EOF")
+	for _, c := range []struct {
+		name           string
+		err            error
+		commit, closed bool
+		want           bool
+	}{
+		{"没出错", nil, true, true, false},
+		{"发出去了，连接在等回话时断了", sent, true, true, true},
+		{"数据库正被关掉，连接被掐断", &pgconn.PgError{Code: "57P01"}, true, true, true},
+		{"数据库明确回了错，连接还在", &pgconn.PgError{Code: "23505"}, true, false, false},
+		{"事务中途断开，整个事务都不算数", sent, false, true, false},
+		{"还没发出去就失败", notSent{}, true, true, false},
+		{"连接早就断了，这一次根本没发", driver.ErrBadConn, true, true, false},
+	} {
+		if got := unsureAfter(c.err, c.commit, c.closed); got != c.want {
+			t.Errorf("%s：说不准 %v，应该是 %v", c.name, got, c.want)
+		}
+	}
+	// 说不准的错误包一层再还回去：外面再包几层也认得出，显示的是给人看的那句话，数据库的原话还取得出来
+	raw := &pgconn.PgError{Code: "57P01", Message: "terminating connection due to administrator command"}
+	var err error = &unsureErr{raw}
+	outer := errors.Join(errors.New("保存节点"), err)
+	var pe *pgconn.PgError
+	if !Unsure(err) || !Unsure(outer) {
+		t.Error("包起来以后要认得出是说不准，外面再包一层也一样")
+	}
+	if Unsure(raw) || Unsure(nil) || Unsure(sent) {
+		t.Error("别的错误不能认成说不准")
+	}
+	if err.Error() != UnsureText {
+		t.Errorf("显示出来的应该是给人看的那句话：%s", err.Error())
+	}
+	if UnsureCause(outer) != error(raw) || UnsureCause(sent) != nil || !errors.As(outer, &pe) || pe.Code != "57P01" {
+		t.Error("数据库的原话要取得出来")
+	}
+}
