@@ -1,23 +1,21 @@
 ![Nodelux](https://raw.githubusercontent.com/Aoliao-aoliao/nodelux/main/.github/images/hero.webp)
 
-> v0.1.6 主要是安全修复，建议所有用户升级。
-> 升级方法：在面板服务器上执行 `nlx update`，再到后台把探针升级到 0.3.8。
+> v0.1.7 是一次修复更新，修了文件管理、插件升级、Windows 卸载等 10 处问题。
+> 升级方法：在面板服务器上执行 `nlx update`。探针还是 0.3.8，不用升级。
 > 从 0.1.2 或更早的版本升级，请先看 [v0.1.3 的更新说明](https://github.com/Aoliao-aoliao/nodelux/releases/tag/v0.1.3)。
 
-- feat: 被动模式的面板和探针先互相确认身份，之后的数据全部加密（探针 0.3.8 起）
-- feat: 前台页脚默认显示作者，可以在后台关掉
-- fix: 修复访客反复刷新能把网络质量页拖到打不开
-- fix: 重装命令和 SSH 安装不再使用节点自己报的面板地址
-- fix: 给某一台节点生成的安装命令，用一次就作废
-- fix: 节点地址变了，保存的 SSH 密码不会发给认不出的机器
-- fix: 收紧 Windows 系统级安装时程序目录的权限
-- fix: 修复远程 MCP 还没批准的登记会被别人挤掉
-- fix: 演示模式不再显示完整的分享码
-- fix: 救援脚本碰到指向别处的数据库链接时停下，备份改放在安装目录
-- fix: 修复前台页脚出现两个 Nodelux
-- build: Docker 镜像更新系统组件，去掉用不到的 npm
+- fix: 修复节点断网时，文件管理要等十几分钟才提示连不上
+- fix: 修复 Windows 上换管理员卸载探针后，原来账号目录里的程序和配置还留着
+- fix: 修复插件升级到一半重启面板或停用后，新版本启动不了却退不回旧版本
+- fix: 修复双栈监控目标只去掉 IPv4 或 IPv6 一行时，另一行也被去掉
+- fix: 修复改过探测间隔后，改之前那段曲线散成点
+- fix: 修复人机验证没加载出来时，要刷新页面才能重试
+- fix: 修复用 PostgreSQL 时数据读到一半连接断开，页面把读到的一半当成全部
+- fix: 修复验证身份时管理员资料没读出来，却提示「未开启 2FA」
+- fix: 修复「其他挂载」里没有类别的硬盘显示 undefined
+- fix: 修复查询 IP 信息失败时，提示里「失败」说了两遍
 
-升级后会看到的变化：[更新说明](https://docs.cccw.xyz/changelog)
+每一条的说明：[更新说明](https://docs.cccw.xyz/changelog)
 
 在线演示：https://demo.cccw.xyz
 
