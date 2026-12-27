@@ -2549,10 +2549,19 @@ function protocolLabel(protocolBadge) {
       return "";
   }
 }
+// 列表里太长的 IPv6 只留前两段和最后一段（2001:db8:…:1a2b），免得把那一列撑宽；短的原样显示。
+// 夹着别的字的也原样显示：点一下复制的是全文，不能有看不见的内容
+function shortIpv6(address) {
+  if (address.length <= 24 || /[^0-9a-f:.]/i.test(address)) {
+    return address;
+  }
+  return address.replace(/^([^:]*:[^:]*:).+(:[^:]+|::)$/, "$1…$2");
+}
 function serverInfoText(server, a = "默认分组") {
   return [
     `名称：${server.name || ""}`,
     `主机：${server.host || ""}`,
+    ...(server.ipv6 ? [`IPv6：${server.ipv6}`] : []),
     `SID：${server.sid || ""}`,
     `协议：${protocolLabel(server.protocolBadge) || "未标记"}`,
     `所属分组：${server.group_names.length > 0 ? server.group_names.join("、") : a}`,
@@ -3988,6 +3997,7 @@ function BillingFields({
   savedCalibrationValue = 0,
   savedCalibrationDate = 0,
   savedTrafficUnitBase,
+  savedTrafficDirection = "both",
   autoRenewRuntime = null,
   onChange,
   onServerChanged,
@@ -5939,11 +5949,12 @@ function BillingFields({
                   <p className="srv-muted-note">
                     {TRAFFIC_DIR_DESCS[values.trafficDirection]}
                   </p>
-                  {values.trafficDirection === "max" &&
-                  savedCalibrationValue !== 0 ? (
-                    <div data-traffic-max-calibration-notice>
+                  {$n &&
+                  values.trafficDirection !== savedTrafficDirection &&
+                  !values.trafficCalibrationGb.trim() ? (
+                    <div data-traffic-direction-notice>
                       <Banner tone="warning">
-                        「取较大」已改为按整个周期上下行各自合计后取较大，本期的校准建议按商家读数重新填一次
+                        本期已用校准过，改方向后旧数不会重算，只有之后的流量按新方向加。要改旧数，点下面的「与商家对账」重新填
                       </Banner>
                     </div>
                   ) : null}
@@ -11769,15 +11780,26 @@ function ServerFormPage({ mode, sid = "" }) {
       );
     } catch {}
   }, []);
-  // 保存、清除校准以后重新取一次详情，页面上「本期已校准」「适用的通知规则」才是新的
-  const reloadSaved = useCallback(async () => {
-    try {
-      const d = await fetchServerDetail(sid);
-      if (et.current && d?.server?.sid === sid) {
-        ke(d);
-      }
-    } catch {}
-  }, [sid]);
+  // 保存、清除校准以后重新取一次详情，页面上「本期已校准」「适用的通知规则」才是新的。
+  // sentIpv6 是刚提交的 IPv6：留空时面板可能填上了探针报的，输入框跟着换成存下来的（这时又在改的就不动）
+  const reloadSaved = useCallback(
+    async (sentIpv6) => {
+      try {
+        const d = await fetchServerDetail(sid);
+        if (et.current && d?.server?.sid === sid) {
+          ke(d);
+          const ipv6 = String(d.server.data?.ssh?.ipv6 || "");
+          const fill = (C) =>
+            C && C.ipv6 === sentIpv6 ? { ...C, ipv6 } : C;
+          if (typeof sentIpv6 === "string" && ipv6 !== sentIpv6) {
+            Ve(fill);
+            Pe(fill);
+          }
+        }
+      } catch {}
+    },
+    [sid],
+  );
   const Sa = useCallback(
     (i, d) => {
       sa.current += 1;
@@ -11885,7 +11907,7 @@ function ServerFormPage({ mode, sid = "" }) {
         sid: d,
       });
       if (isEdit) {
-        void reloadSaved();
+        void reloadSaved(w.ipv6);
       }
     },
     [Ga, isEdit, localVaultEnabled, reloadSaved],
@@ -15885,6 +15907,7 @@ ${tt.message}`
                     ? 1000
                     : 1024
                 }
+                savedTrafficDirection={H?.server?.traffic_direction || "both"}
                 autoRenewRuntime={H?.server?.data?.billing ?? null}
                 onServerChanged={reloadSaved}
                 onChange={(i) =>
@@ -21819,6 +21842,14 @@ function ServersListPage() {
     const Ne = `${p}:${r.sid}`;
     const ue = We === Ne;
     const Re = protocolLabel(r.protocolBadge);
+    const rowIpv6 = !Ge && r.ipv6 && r.ipv6 !== r.host ? r.ipv6 : ""; // 隐藏地址时，上面那行「主机地址已隐藏」就够了
+    const copyIpv6 = async () => {
+      const copied = await copyText(r.ipv6);
+      n_2(
+        copied ? "已复制 IPv6 地址" : "复制失败",
+        copied ? "success" : "warning",
+      );
+    };
     const xe = Ie === "resource" ? ut.get(r.sid) : undefined;
     const St = groupIdsOf(r);
     const ze =
@@ -22040,6 +22071,20 @@ function ServersListPage() {
                 </span>
               ) : null}
             </div>
+            {rowIpv6 ? (
+              <div className="srv-sub-text flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="srv-host-copy"
+                  data-row-ipv6
+                  data-tooltip={`点击复制 ${rowIpv6}`}
+                  aria-label={`复制 ${r.name} IPv6 地址`}
+                  onClick={copyIpv6}
+                >
+                  {shortIpv6(rowIpv6)}
+                </button>
+              </div>
+            ) : null}
             {r.reportSwitch ? (
               <div
                 className="srv-muted-note flex flex-wrap items-center gap-1.5"
@@ -22431,6 +22476,24 @@ function ServersListPage() {
                       ) : null}
                     </div>
                   </div>
+                  {r.ipv6 ? (
+                    <div className="srv-peek-kv">
+                      <span className="srv-fact-label">IPv6</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="srv-mono-text break-all">
+                          {Ge ? "IPv6 地址已隐藏" : r.ipv6}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon="copy"
+                          onClick={copyIpv6}
+                        >
+                          复制 IPv6
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
                   <div className="srv-peek-kv">
                     <span className="srv-fact-label">协议</span>
                     <span>
