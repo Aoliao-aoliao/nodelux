@@ -26,7 +26,7 @@ import (
 	"nodelux/web"
 )
 
-const AppVersion = "0.1.9"
+const AppVersion = "0.1.10"
 
 type Config struct {
 	Listen  string
@@ -87,8 +87,9 @@ type Server struct {
 	logStore *logs.Store
 	updates  updateChecker
 
-	ntOnce sync.Once
-	ntf    *notifier
+	ntOnce  sync.Once
+	ntf     *notifier
+	seenURL atomic.Pointer[seenAddr] // 站长上一次打开后台用的地址，见 sawAdmin
 
 	wsMu    sync.Mutex
 	wsTotal int
@@ -434,6 +435,9 @@ func (s *Server) requireAdmin(h http.Handler) http.Handler {
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			defer s.resp.clear()
+			if !sess.Demo {
+				s.sawAdmin(r)
+			}
 		}
 		h.ServeHTTP(w, r)
 	})
