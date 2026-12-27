@@ -612,6 +612,8 @@ func serveFileDownload(w http.ResponseWriter, path, name string) {
 
 // downloadCurrent 下载当前数据库：full 原始 .db，gz 压缩，lite 去掉监控数据后压缩。
 // exported 数据库被下载时发安全通知。
+// 下载数据库、备份和查看保存的 SSH 密码不一样：操作记录写不进去时也照样给下载（那边是不给看，见 unrecorded）。
+// 写不进去多半是硬盘满了、出错了，正是最需要把数据拿出来的时候；这次下载会记在运行日志里。
 func (s *Server) exported(r *http.Request, what string) {
 	go s.securityEvent("sensitiveExport", "数据库已被下载", what+" 已被管理员下载（来源 IP "+clientIP(r)+"）。不是你本人操作的话，请尽快修改密码")
 }
@@ -694,9 +696,14 @@ func (s *Server) backupRoutes(a func(string, http.HandlerFunc)) {
 		if s.needReauth(w, r) {
 			return
 		}
+		path := filepath.Join(s.backupDir(), name)
+		if !fileExists(path) { // 没有这个文件：不记成下载过，也不发「数据库被下载」的通知
+			fail(w, 404, "NOT_FOUND", "备份不存在")
+			return
+		}
 		s.audit(r, "database_backup_downloaded", map[string]any{"name": name})
 		s.exported(r, "备份文件 "+name)
-		serveFileDownload(w, filepath.Join(s.backupDir(), name), name)
+		serveFileDownload(w, path, name)
 	})
 	a("GET /api/admin/database-backups/protection/download/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
@@ -707,8 +714,14 @@ func (s *Server) backupRoutes(a func(string, http.HandlerFunc)) {
 		if s.needReauth(w, r) {
 			return
 		}
+		path := filepath.Join(s.protectDir(), name)
+		if !fileExists(path) {
+			fail(w, 404, "NOT_FOUND", "备份不存在")
+			return
+		}
+		s.audit(r, "database_backup_downloaded", map[string]any{"name": name, "kind": "protection"})
 		s.exported(r, "保护副本 "+name)
-		serveFileDownload(w, filepath.Join(s.protectDir(), name), name)
+		serveFileDownload(w, path, name)
 	})
 	a("DELETE /api/admin/database-backups/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
