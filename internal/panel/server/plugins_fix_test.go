@@ -712,9 +712,103 @@ func TestPluginRetryNote(t *testing.T) {
 			t.Errorf("第 %d 次：%q，后面那句应该去得掉", i+1, r.Err)
 		}
 	}
+	if s := plugRetryNote.ReplaceAllString("出错，数据库恢复后自动重启", ""); s != "出错" {
+		t.Errorf("等数据库的那句也应该去得掉：%q", s)
+	}
 	p.mu.Lock()
 	p.dropRetry("x")
 	p.mu.Unlock()
+}
+
+// 数据库断开了很久：插件一直等着，数据库好了自己起来，不用人再去开关一次。试了几次还不行时发一条通知，只发一条；
+// 数据库整个读不了的时候不去起进程，只隔一会儿看一眼。
+func TestPluginWaitsForDB(t *testing.T) {
+	needShell(t)
+	waits := plugRetryWaits
+	t.Cleanup(func() { plugRetryWaits = waits }) // 排在 shutdown 后面做：那时候没有插件在跑了
+	plugRetryWaits = []time.Duration{50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond}
+	s := plugServer(t)
+	p := s.plugins()
+	p.nodeBin = filepath.Join(t.TempDir(), "node")
+	mustDo(t, os.WriteFile(p.nodeBin, []byte(fakeNode), 0o755))
+	t.Cleanup(p.shutdown)
+	set(t, s, settingPluginDevMode, true)
+	const id = "nlx-t"
+	files := testPkg("1.0.0", 1)
+	files["manifest.json"] = []byte(strings.Replace(string(files["manifest.json"]), `"fresh":false`, `"fresh":true`, 1))
+	_, _, err := p.install(files, installOpts{source: "dev"})
+	mustDo(t, err)
+	// until 等到 ok 为止，回那时候的样子：第几次在试、起过几个进程
+	until := func(what string, ok func(c plugRec, tries int) bool) (c plugRec) {
+		t.Helper()
+		for range 200 {
+			tries := 0
+			p.mu.Lock()
+			c = *p.recs[id]
+			if rt := p.retries[id]; rt != nil {
+				tries = rt.n
+			}
+			p.mu.Unlock()
+			if ok(c, tries) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("%s：一直没等到，停在 %s %s", what, c.State, c.Err)
+		return
+	}
+	running := func(c plugRec, _ int) bool { return c.State == "enabled" }
+	until("装好以后", running)
+
+	// 开发者模式确实关着：插件自己的代码跑起来之前要拦住
+	p.stop(id, "retry")
+	set(t, s, settingPluginDevMode, false)
+	p.start(id)
+	if c := p.copyRec(p.waitSettled(id)); c.State != "failed" || c.Err != devOffText {
+		t.Errorf("开发者模式关着，开发包应该停下：%s %s", c.State, c.Err)
+	}
+	p.stop(id, "retry") // 等它的进程退干净
+	set(t, s, settingPluginDevMode, true)
+	p.apply(id)
+	until("开发者模式打开以后", running)
+	// 没读到开没开：不能当成关着，跑着的接着跑
+	withoutTable(t, s, "settings", func() {
+		if c := p.copyRec(p.apply(id)); c.State != "enabled" {
+			t.Errorf("没读到开发者模式开没开，就把跑着的开发包停了：%s %s", c.State, c.Err)
+		}
+	})
+	mustDo(t, s.saveRule(newRule("系统提醒", "builtin", "", map[string]any{"mode": "all"}, map[string]any{"builtin": "system-notice"},
+		map[string]any{"events": map[string]any{"storageCapacity": true}}, map[string]any{}, defActions(), true)))
+
+	// 插件自己的表读不到：每次都要起了进程才知道，隔着试，比原来的三次多得多也不停
+	withoutTable(t, s, "plugin_settings", func() {
+		p.stop(id, "retry")
+		p.apply(id)
+		until("数据库的问题", func(c plugRec, tries int) bool { return c.State == "failed" && tries > 2*len(waits) })
+	})
+	until("数据库好了以后", running)
+	if n := count(t, s, `SELECT COUNT(*) FROM notify_events WHERE target_key='plugin-status:nlx-t'`); n != 1 {
+		t.Errorf("试了几次还不行应该发一条通知，只发一条：发了 %d 条", n)
+	}
+
+	// 整个数据库都读不了：不起进程，写明在等什么；好了马上起来
+	withoutTable(t, s, "plugin_settings", func() {
+		p.stop(id, "retry")
+		p.apply(id)
+		until("数据库的问题", func(c plugRec, tries int) bool { return c.State == "failed" && tries > 0 })
+		withoutTable(t, s, "settings", func() {
+			c := until("数据库读不了", func(c plugRec, _ int) bool { return strings.HasSuffix(c.Err, "，数据库恢复后自动重启") })
+			if c.State != "failed" || !strings.Contains(c.Err, "没有启动") {
+				t.Errorf("等数据库的时候要写明原因：%s %s", c.State, c.Err)
+			}
+			gen := plugGen.Load()
+			time.Sleep(10 * plugRetryWaits[0])
+			if n := plugGen.Load(); n != gen {
+				t.Errorf("数据库读不了的时候又起了 %d 个进程", n-gen)
+			}
+		})
+	})
+	until("数据库好了以后", running)
 }
 
 // 升级后新版没启动成，是因为数据库连不上（不是这一版坏了）：不退回旧版，新旧两版的文件都留着，等自动重启；
@@ -901,5 +995,42 @@ func TestPluginUpgradeDBDown(t *testing.T) {
 		t.Errorf("退回 1.0.0 以后：%+v，数据 %s，旧版目录还在 %v", r, v, hasPrev())
 	} else if c := p.copyRec(r); c.Version != "1.0.0" || c.State != "pending-approval" || strings.Contains(fmt.Sprint(c.Approved), "secrets") {
 		t.Errorf("退回的 1.0.0 应该等着批准，批准过的权限不能多出来：v%s %s %v", c.Version, c.State, c.Approved)
+	}
+}
+
+// 数据库读不到时，插件页、装开发包、开启开发包都要说没读到，不能说成开发者模式关着；真关着的还是说关着。
+func TestDevModeUnread(t *testing.T) {
+	s := plugServer(t)
+	p, h := s.plugins(), plugMux(s)
+	p.recs["x"] = &plugRec{ID: "x", Source: "dev", State: "disabled", m: &pmManifest{Name: "X"}}
+	const base = "/api/admin/packages/dev-"
+	check := func(status any, code string) {
+		t.Helper()
+		_, _, e1 := p.install(testPkg("1.0.0", 1), installOpts{source: "dev"})
+		_, e2 := p.setEnabled("x", true)
+		for _, err := range []error{e1, e2} {
+			var pe *pmError
+			if !errors.As(err, &pe) || pe.Code != code || pe.Status != status {
+				t.Errorf("应该是 %v %s：%v", status, code, err)
+			}
+		}
+		if r := do(h, "POST", base+"install", `{"dir":"x"}`); r["_status"] != status || r["errorCode"] != code {
+			t.Errorf("装开发包应该回 %v %s：%v", status, code, r)
+		}
+	}
+	set(t, s, settingPluginDevMode, false)
+	check(409, "PLUGIN_DEV_MODE_OFF")
+	set(t, s, settingPluginDevMode, true)
+	withoutTable(t, s, "settings", func() {
+		check(503, "DB_READ_FAILED")
+		if r := do(h, "GET", base+"mode", ""); r["_status"] != 503 || r["errorCode"] != "DB_READ_FAILED" {
+			t.Errorf("开关没读到，不能说成关着：%v", r)
+		}
+		if w := p.devFolders()["warning"]; w != dbDownText {
+			t.Errorf("开发目录里应该说没读到：%v", w)
+		}
+	})
+	if r := do(h, "GET", base+"mode", ""); r["_status"] != 200 || mm(r["data"])["enabled"] != true {
+		t.Errorf("读得到以后应该是开着：%v", r)
 	}
 }
