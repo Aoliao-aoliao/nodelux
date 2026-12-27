@@ -338,6 +338,13 @@ func (s *Server) apiServerDetail(w http.ResponseWriter, r *http.Request) {
 	if t := sshTarget(v); t.Host != "" { // 编辑页 SSH 主机留空时，用节点地址补上
 		data["ssh"] = mergeMap(data["ssh"], map[string]any{"host": t.Host, "port": t.Port, "username": t.Username})
 	}
+	// 自动认到的 IPv6、系统只记在列里，data 里没有：不带给编辑页的话，照着保存就冲掉了
+	if v.IPv6 != "" {
+		data["ssh"] = mergeMap(data["ssh"], map[string]any{"ipv6": v.IPv6})
+	}
+	if v.Platform != "" {
+		data["installProfile"] = mergeMap(data["installProfile"], map[string]any{"platform": v.Platform})
+	}
 	_, apiPort, _ := apiInfo(v)
 	data["api"] = mergeMap(data["api"], map[string]any{"mode": !isPassive(v), "port": apiPort})
 	if v.LocationCode != "" {
@@ -477,10 +484,16 @@ func (s *Server) applyForm(v *store.Server, f *serverForm) {
 				v.Host, ssh["host"] = h, h
 			}
 			if h, okH := ssh["ipv6"].(string); okH {
-				if h = strings.TrimSpace(h); h != v.IPv6 && !validHost(h) {
+				h = strings.TrimSpace(h)
+				if autoIPv6(joinMap(apiData(v), mm(f.Data["api"]))) { // 开着自动更新：留空不算清空，刚打开开关的也不用等地址再变一次，都用探针报上来的
+					if p, _ := s.nodePublicIP(v.SID); h == "" || p.V6 != "" && h == v.IPv6 && !autoIPv6(apiData(v)) {
+						h = p.V6
+					}
+				}
+				if h != v.IPv6 && !validHost(h) {
 					f.hostErr = "IPv6 地址格式不正确"
 				}
-				v.IPv6 = h
+				v.IPv6, ssh["ipv6"] = h, h
 			}
 			f.saveCred, f.sshErr = s.credFromForm(v, ssh)
 		}
@@ -689,6 +702,17 @@ func mergeFormData(v *store.Server, data map[string]any) map[string]any {
 	old := map[string]any{}
 	_ = json.Unmarshal(v.Data, &old)
 	delete(old, "agentConfig") // 只有这次提交了探针参数才处理；已存的由 applyForm 保留
+	// 自动认到的主机、IPv6、系统只写在列里，data 里还是空的、旧的：只改别的项时，不能拿它盖回去
+	if m, has := old["ssh"].(map[string]any); has {
+		for k, now := range map[string]string{"host": v.Host, "ipv6": v.IPv6} {
+			if x, _ := m[k].(string); x == "" && now != "" {
+				m[k] = now
+			}
+		}
+	}
+	if m, has := old["installProfile"].(map[string]any); has && v.Platform != "" {
+		m["platform"] = v.Platform
+	}
 	for k, val := range data {
 		m, isMap := val.(map[string]any)
 		switch {

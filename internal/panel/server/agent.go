@@ -37,7 +37,7 @@ func (s *Server) agentRegister(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "BAD_REQUEST", "请求格式错误")
 		return
 	}
-	protocol.Clean(&req.Hello)
+	req.Hello.Clean()
 	limKey := "agent:" + clientIP(r)
 	if !s.loginLimit.take(limKey, loginMax) {
 		fail(w, 429, "TOO_MANY_ATTEMPTS", "尝试次数过多")
@@ -115,7 +115,7 @@ func (s *Server) agentRegister(w http.ResponseWriter, r *http.Request) {
 			v.Host = ip.String()
 		}
 	}
-	if v.IPv6 == "" {
+	if v.IPv6 == "" && autoIPv6(apiData(v)) { // 关了「自动更新 IPv6」又清空的，重装也不补回来
 		v.IPv6 = req.Hello.IPv6
 	}
 	if v.LocationCode == "" {
@@ -217,6 +217,21 @@ func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
 	s.agentSession(r.Context(), c, v, clientIP(r), origin(r), "active", 0)
 }
 
+// saveHello 记下探针连上时报的版本和机器资料。
+func (s *Server) saveHello(sid string, h protocol.Hello, hostInfo json.RawMessage) {
+	v6 := h.IPv6
+	if v, err := s.store.Server(sid); err == nil {
+		if !autoIPv6(apiData(v)) { // 关了「自动更新 IPv6」：清空以后就一直空着，不再补回来
+			v6 = ""
+		}
+		if h.OS == "windows" && v.Platform != "windows" { // 以前在编辑页点一次保存就会变成 Linux，连上时改回来
+			v.Platform = "windows"
+			_ = s.store.SaveServer(v)
+		}
+	}
+	_ = s.store.SetAgentInfo(sid, h.Version, hostInfo, h.IPv4, v6)
+}
+
 // agentSession 一条探针连接上的完整会话。mode：active = 探针连面板，passive = 面板连探针（port 为探针监听端口）。
 func (s *Server) agentSession(ctx context.Context, c protocol.Conn, v *store.Server, ip, from, mode string, port int) {
 	c.SetReadLimit(4 << 20)
@@ -229,12 +244,15 @@ func (s *Server) agentSession(ctx context.Context, c protocol.Conn, v *store.Ser
 	s.setAgent(sid, ac)
 	s.setEffMode(sid, mode, port)
 	s.log.Info("agent online", "sid", sid, "ip", ip, "mode", mode)
+	var lastHello, lastTouch time.Time
 	defer func() {
 		s.hub.AgentDisconnected(sid, ac)
 		if s.dropAgent(sid, ac) { // 已经被新连接顶替时，新连接的数据不能动
 			s.metrics.Disconnect(sid)
 		}
-		_ = s.store.TouchServer(sid, time.Now().Unix())
+		if !lastTouch.IsZero() { // 连上了、还没发来数据就断开的，不算上线过
+			_ = s.store.TouchServer(sid, time.Now().Unix())
+		}
 		s.clearEffMode(sid, ac)
 		ac.Kick("bye")
 		s.log.Info("agent offline", "sid", sid)
@@ -252,7 +270,6 @@ func (s *Server) agentSession(ctx context.Context, c protocol.Conn, v *store.Ser
 		return
 	}
 
-	lastTouch := time.Time{}
 	oldNoV6 := false
 	for {
 		rctx, cancel := context.WithTimeout(ctx, 90*time.Second) // 90 秒没有任何消息就断开
@@ -267,9 +284,11 @@ func (s *Server) agentSession(ctx context.Context, c protocol.Conn, v *store.Ser
 		}
 		switch env.T {
 		case "hello":
+			time.Sleep(time.Until(lastHello.Add(time.Second))) // 正常的几分钟才报一次；被人控制了连着刷的，一秒只处理一条
+			lastHello = time.Now()
 			var h protocol.Hello
 			if json.Unmarshal(env.D, &h) == nil {
-				protocol.Clean(&h)
+				h.Clean()
 				ac.hostname.Store(h.Hostname)
 				ac.panel.Store(strings.TrimRight(h.Panel, "/"))
 				oldNoV6 = !verGE(h.Version, "0.3.7") && h.IPv6 == ""
@@ -277,7 +296,7 @@ func (s *Server) agentSession(ctx context.Context, c protocol.Conn, v *store.Ser
 					"os": h.OS, "arch": h.Arch, "features": h.Features, "kernel": h.Kernel, "virtualization": h.Virtualization, "cpuModel": h.CPUModel, "cpuCores": h.CPUCores,
 					"autoUpgrade": h.AutoUpgrade,  // 节点上用 nlxa 设过才有，见 autoUpLocked
 					"panel":       ac.panelURL()}) // 离线后也知道它连着哪个地址，见 panelOf
-				_ = s.store.SetAgentInfo(sid, h.Version, hi, h.IPv4, h.IPv6)
+				s.saveHello(sid, h, hi)
 				s.recordHelloIP(sid, h, ip)
 				s.rolloutHello(sid, h)
 				s.setAgentFeatures(sid, h.Features)
