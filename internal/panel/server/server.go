@@ -26,7 +26,7 @@ import (
 	"nodelux/web"
 )
 
-const AppVersion = "0.1.10"
+const AppVersion = "0.1.11"
 
 type Config struct {
 	Listen  string
@@ -64,6 +64,7 @@ type Server struct {
 	wpAllowVer      int64 // wpAllow 是按哪一版个性化设置算的
 
 	loginLimit limiter
+	helloAt    sync.Map   // 每台探针上次报资料的时间
 	authMu     sync.Mutex // 管理员账户“读取 → 校验 → 保存”串行，防止一次性验证码被同时用两次
 	capLogin   *capStore
 	tfMu       sync.Mutex
